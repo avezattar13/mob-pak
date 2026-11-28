@@ -1,35 +1,3 @@
-from fastapi import FastAPI, Query
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
-import pyarrow.dataset as ds
-import pyarrow.compute as pc
-from huggingface_hub import HfFileSystem
-import os
-import time
-import json
-
-app = FastAPI(title="Pak-DB API")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# --- Configuration ---
-REPO_ID = "avezattar/pak-db"
-HF_TOKEN = os.getenv("HF_TOKEN") 
-
-global_fs = HfFileSystem(token=HF_TOKEN)
-
-FILE_LIST = [f"datasets/{REPO_ID}/part0{i}.parquet" for i in range(1, 5)]
-
-@app.get("/")
-def root():
-    return {"status": "online", "message": "Go to /search?q=YOUR_QUERY"}
-
 @app.get("/search")
 def search(q: str = Query(..., description="Phone number to search")):
     start_time = time.time()
@@ -40,13 +8,10 @@ def search(q: str = Query(..., description="Phone number to search")):
         # Load dataset
         dataset = ds.dataset(FILE_LIST, filesystem=global_fs, format="parquet")
         
-        # FIX: Use a list of expressions for OR logic instead of pc.or_
-        filter_expr = [
-            (pc.field("telephone") == query_val),
-            (pc.field("telephone2") == query_val)
-        ]
+        # FIX: Use the bitwise | operator to combine expressions
+        filter_expr = (pc.field("telephone") == query_val) | (pc.field("telephone2") == query_val)
         
-        # Scan with list of filters
+        # Scan with the single Expression
         table = dataset.scanner(filter=filter_expr, use_threads=False).head(50) 
         raw_records = table.to_pylist()
         
