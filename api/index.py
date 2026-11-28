@@ -7,6 +7,7 @@ from huggingface_hub import HfFileSystem
 import os
 import time
 import json
+import traceback
 
 app = FastAPI(title="Pak-DB API")
 
@@ -22,7 +23,12 @@ app.add_middleware(
 REPO_ID = "avezattar/pak-db"
 HF_TOKEN = os.getenv("HF_TOKEN") 
 
-global_fs = HfFileSystem(token=HF_TOKEN)
+# Initialize the filesystem globally so it reuses the connection
+try:
+    global_fs = HfFileSystem(token=HF_TOKEN)
+except Exception as e:
+    print(f"Failed to initialize HfFileSystem: {e}")
+    global_fs = None
 
 FILE_LIST = [f"datasets/{REPO_ID}/part0{i}.parquet" for i in range(1, 5)]
 
@@ -34,21 +40,26 @@ def root():
 def search(q: str = Query(..., description="Phone number to search")):
     start_time = time.time()
     
+    if not global_fs:
+        return Response(
+            content=json.dumps({"error": "HuggingFace filesystem failed to initialize. Check HF_TOKEN."}), 
+            media_type="application/json",
+            status_code=500
+        )
+        
     try:
         query_val = q.strip()
 
         # Load dataset
         dataset = ds.dataset(FILE_LIST, filesystem=global_fs, format="parquet")
         
-        # We scan for 'telephone' first.
-        filter_expr_1 = pc.field("telephone") == query_val
-        table_1 = dataset.scanner(filter=filter_expr_1, use_threads=False).head(50) 
-        results = table_1.to_pylist()
+        # Use native Python | operator which PyArrow translates to or_
+        # But we apply it safely
+        filter_expr = (pc.field("telephone") == query_val) | (pc.field("telephone2") == query_val)
         
-        # Then we scan for 'telephone2' to avoid the missing 'or_' kernel.
-        filter_expr_2 = pc.field("telephone2") == query_val
-        table_2 = dataset.scanner(filter=filter_expr_2, use_threads=False).head(50) 
-        results.extend(table_2.to_pylist())
+        # Scan with filter
+        table = dataset.scanner(filter=filter_expr, use_threads=False).head(50) 
+        results = table.to_pylist()
         
         elapsed = time.time() - start_time
         
@@ -69,7 +80,6 @@ def search(q: str = Query(..., description="Phone number to search")):
                 media_type="application/json"
             )
             
-        # Clean the output
         for i, row in enumerate(results, 1):
             clean_row = {k: v for k, v in row.items() if v is not None}
             clean_row["result_id"] = i
@@ -81,7 +91,15 @@ def search(q: str = Query(..., description="Phone number to search")):
         )
         
     except Exception as e:
+        # This will print the actual error to Vercel logs
+        error_trace = traceback.format_exc()
+        print(error_trace)
+        
         return Response(
-            content=json.dumps({"error": str(e)}, indent=4), 
-            media_type="application/json"
+            content=json.dumps({
+                "error": str(e),
+                "type": type(e).__name__
+            }, indent=4), 
+            media_type="application/json",
+            status_code=500
         )
